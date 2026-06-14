@@ -1238,6 +1238,31 @@ const send_job_message: Operation = {
   },
 };
 
+// --- Erasure ---
+
+const delete_by_source_id: Operation = {
+  name: 'delete_by_source_id',
+  description: 'GDPR-style erasure: delete every page derived ONLY from the given ingest source_ref (keyed off ingest_log). Pages that also derive from another source are flagged for human review instead of deleted. Use dry_run to preview the blast radius first.',
+  params: {
+    source_ref: { type: 'string', required: true, description: 'The ingest_log source_ref to erase (e.g. gmail:MSGID, fireflies:ID)' },
+    dry_run: { type: 'boolean', description: 'Preview affected pages without deleting (default: false)' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    const sourceRef = p.source_ref as string;
+    const dry = ctx.dryRun || (p.dry_run as boolean) || false;
+    const res = await ctx.engine.deleteBySourceId(sourceRef, { dryRun: dry });
+    // Tier-1-style operational breadcrumb (no PII: source_ref + counts only).
+    ctx.logger.info(
+      `[gbrain] delete_by_source_id ${dry ? '(dry-run) ' : ''}ref=${sourceRef} ` +
+      `matched=${res.ingest_rows_matched} ${dry ? 'would_delete' : 'deleted'}=${res.pages_deleted.length} ` +
+      `flagged_multi_source=${res.flagged_multi_source.length}`,
+    );
+    return { dry_run: dry, ...res };
+  },
+  cliHints: { name: 'delete-by-source', positional: ['source_ref'] },
+};
+
 // --- Orphans ---
 
 const find_orphans: Operation = {
@@ -1279,6 +1304,8 @@ export const operations: Operation[] = [
   resolve_slugs, get_chunks,
   // Ingest log
   log_ingest, get_ingest_log,
+  // Erasure
+  delete_by_source_id,
   // Files
   file_list, file_upload, file_url,
   // Jobs (Minions)

@@ -13,6 +13,26 @@ export function validateSlug(slug: string): string {
 }
 
 /**
+ * Collect the union of page slugs from a set of ingest_log rows' `pages_updated`
+ * columns. Handles both a parsed JSONB array (postgres.js / PGLite normal case)
+ * and a stringified array (the v0.12.0 double-encode legacy case) so erasure
+ * still works on brains that predate repair-jsonb. Used by deleteBySourceId.
+ */
+export function collectIngestSlugs(rows: Array<{ pages_updated?: unknown }>): string[] {
+  const out = new Set<string>();
+  for (const r of rows) {
+    let pu: unknown = r.pages_updated;
+    if (typeof pu === 'string') {
+      try { pu = JSON.parse(pu); } catch { pu = []; }
+    }
+    if (Array.isArray(pu)) {
+      for (const s of pu) if (typeof s === 'string' && s.length > 0) out.add(s);
+    }
+  }
+  return [...out];
+}
+
+/**
  * SHA-256 hash of page content, used for import idempotency.
  * Hashes all PageInput fields to match importFromContent's hash algorithm.
  */

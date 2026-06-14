@@ -7,6 +7,42 @@ import type { EngineConfig } from './types.ts';
 function getConfigDir() { return join(homedir(), '.gbrain'); }
 function getConfigPath() { return join(getConfigDir(), 'config.json'); }
 
+/**
+ * Profile (a.k.a. "brain") selector. One gbrain binary can front multiple brains
+ * — e.g. a Knowledge brain and a separate PII vault, each its own Postgres DB.
+ * The active profile is chosen by `--brain <name>` (CLI) which sets GBRAIN_PROFILE,
+ * or by setting GBRAIN_PROFILE directly. No profile => the default config.json,
+ * preserving existing single-brain behavior exactly.
+ *
+ * A profile's config lives at ~/.gbrain/profiles/<name>.json (same shape as
+ * config.json). Profile names are validated to prevent path traversal.
+ */
+export function activeProfile(): string | null {
+  const p = process.env.GBRAIN_PROFILE;
+  if (!p) return null;
+  validateProfileName(p);
+  return p;
+}
+
+export function validateProfileName(name: string): void {
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) {
+    throw new Error(
+      `Invalid brain/profile name: "${name}" (allowed: alphanumeric, hyphen, underscore; must start alphanumeric)`,
+    );
+  }
+}
+
+function getProfilePath(name: string): string {
+  validateProfileName(name);
+  return join(getConfigDir(), 'profiles', `${name}.json`);
+}
+
+/** Resolve the config file path for the active profile (or the default). */
+export function activeConfigPath(): string {
+  const profile = activeProfile();
+  return profile ? getProfilePath(profile) : getConfigPath();
+}
+
 export interface GBrainConfig {
   engine: 'postgres' | 'pglite';
   database_url?: string;
@@ -22,7 +58,8 @@ export interface GBrainConfig {
 export function loadConfig(): GBrainConfig | null {
   let fileConfig: GBrainConfig | null = null;
   try {
-    const raw = readFileSync(getConfigPath(), 'utf-8');
+    // Reads the active profile's config when GBRAIN_PROFILE is set, else config.json.
+    const raw = readFileSync(activeConfigPath(), 'utf-8');
     fileConfig = JSON.parse(raw) as GBrainConfig;
   } catch { /* no config file */ }
 

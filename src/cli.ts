@@ -22,6 +22,22 @@ const CLI_ONLY = new Set(['init', 'upgrade', 'post-upgrade', 'check-update', 'in
 
 async function main() {
   const args = process.argv.slice(2);
+
+  // Global `--brain <name>` selector: pick which brain/profile to operate on.
+  // Strip it from args (it is not a subcommand or a per-op flag) and expose it
+  // via GBRAIN_PROFILE so loadConfig() resolves the right profile config. No
+  // flag => default config.json (unchanged single-brain behavior).
+  const brainIdx = args.indexOf('--brain');
+  if (brainIdx !== -1) {
+    const name = args[brainIdx + 1];
+    if (!name || name.startsWith('-')) {
+      console.error('--brain requires a profile name, e.g. --brain enereg-knowledge');
+      process.exit(1);
+    }
+    process.env.GBRAIN_PROFILE = name;
+    args.splice(brainIdx, 2);
+  }
+
   let command = args[0];
 
   if (!command || command === '--help' || command === '-h') {
