@@ -2,7 +2,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { vector } from '@electric-sql/pglite/vector';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import type { Transaction } from '@electric-sql/pglite';
-import type { BrainEngine, LinkBatchInput, TimelineBatchInput } from './engine.ts';
+import type { BrainEngine, LinkBatchInput, TimelineBatchInput, DeleteBySourceResult } from './engine.ts';
 import { MAX_SEARCH_LIMIT, clampSearchLimit } from './engine.ts';
 import { runMigrations } from './migrate.ts';
 import { PGLITE_SCHEMA_SQL } from './pglite-schema.ts';
@@ -19,7 +19,7 @@ import type {
   IngestLogEntry, IngestLogInput,
   EngineConfig,
 } from './types.ts';
-import { validateSlug, contentHash, rowToPage, rowToChunk, rowToSearchResult } from './utils.ts';
+import { validateSlug, contentHash, rowToPage, rowToChunk, rowToSearchResult, collectIngestSlugs } from './utils.ts';
 
 type PGLiteDB = PGlite;
 
@@ -927,6 +927,46 @@ export class PGLiteEngine implements BrainEngine {
       [limit]
     );
     return rows as unknown as IngestLogEntry[];
+  }
+
+  async deleteBySourceId(
+    sourceRef: string,
+    opts?: { dryRun?: boolean },
+  ): Promise<DeleteBySourceResult> {
+    const dryRun = opts?.dryRun ?? false;
+    const { rows } = await this.db.query(
+      `SELECT pages_updated FROM ingest_log WHERE source_ref = $1`,
+      [sourceRef]
+    );
+    const slugs = collectIngestSlugs(rows as Array<{ pages_updated?: unknown }>);
+
+    const toDelete: string[] = [];
+    const flagged: string[] = [];
+    for (const slug of slugs) {
+      const { rows: cr } = await this.db.query(
+        `SELECT count(DISTINCT source_ref)::int AS n
+           FROM ingest_log WHERE jsonb_exists(pages_updated, $1)`,
+        [slug]
+      );
+      const n = Number((cr[0] as { n?: number } | undefined)?.n ?? 0);
+      if (n > 1) flagged.push(slug);
+      else toDelete.push(slug);
+    }
+
+    if (!dryRun) {
+      // FK cascade removes chunks/links/timeline/raw_data/files/versions.
+      if (toDelete.length > 0) {
+        await this.db.query(`DELETE FROM pages WHERE slug = ANY($1)`, [toDelete]);
+      }
+      await this.db.query(`DELETE FROM ingest_log WHERE source_ref = $1`, [sourceRef]);
+    }
+
+    return {
+      source_ref: sourceRef,
+      ingest_rows_matched: rows.length,
+      pages_deleted: toDelete,
+      flagged_multi_source: flagged,
+    };
   }
 
   // Sync

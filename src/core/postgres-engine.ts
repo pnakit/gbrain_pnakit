@@ -1,5 +1,5 @@
 import postgres from 'postgres';
-import type { BrainEngine, LinkBatchInput, TimelineBatchInput } from './engine.ts';
+import type { BrainEngine, LinkBatchInput, TimelineBatchInput, DeleteBySourceResult } from './engine.ts';
 import { MAX_SEARCH_LIMIT, clampSearchLimit } from './engine.ts';
 import { runMigrations } from './migrate.ts';
 import { SCHEMA_SQL } from './schema-embedded.ts';
@@ -17,7 +17,7 @@ import type {
 } from './types.ts';
 import { GBrainError } from './types.ts';
 import * as db from './db.ts';
-import { validateSlug, contentHash, rowToPage, rowToChunk, rowToSearchResult, parseEmbedding, tryParseEmbedding } from './utils.ts';
+import { validateSlug, contentHash, rowToPage, rowToChunk, rowToSearchResult, parseEmbedding, tryParseEmbedding, collectIngestSlugs } from './utils.ts';
 
 export class PostgresEngine implements BrainEngine {
   private _sql: ReturnType<typeof postgres> | null = null;
@@ -983,6 +983,42 @@ export class PostgresEngine implements BrainEngine {
       SELECT * FROM ingest_log ORDER BY created_at DESC LIMIT ${limit}
     `;
     return rows as unknown as IngestLogEntry[];
+  }
+
+  async deleteBySourceId(
+    sourceRef: string,
+    opts?: { dryRun?: boolean },
+  ): Promise<DeleteBySourceResult> {
+    const dryRun = opts?.dryRun ?? false;
+    const sql = this.sql;
+    const rows = await sql`SELECT pages_updated FROM ingest_log WHERE source_ref = ${sourceRef}`;
+    const slugs = collectIngestSlugs(rows as unknown as Array<{ pages_updated?: unknown }>);
+
+    const toDelete: string[] = [];
+    const flagged: string[] = [];
+    for (const slug of slugs) {
+      const cr = await sql`
+        SELECT count(DISTINCT source_ref)::int AS n
+          FROM ingest_log WHERE jsonb_exists(pages_updated, ${slug})`;
+      const n = Number((cr[0] as { n?: number } | undefined)?.n ?? 0);
+      if (n > 1) flagged.push(slug);
+      else toDelete.push(slug);
+    }
+
+    if (!dryRun) {
+      // FK cascade removes chunks/links/timeline/raw_data/files/versions.
+      if (toDelete.length > 0) {
+        await sql`DELETE FROM pages WHERE slug = ANY(${toDelete})`;
+      }
+      await sql`DELETE FROM ingest_log WHERE source_ref = ${sourceRef}`;
+    }
+
+    return {
+      source_ref: sourceRef,
+      ingest_rows_matched: rows.length,
+      pages_deleted: toDelete,
+      flagged_multi_source: flagged,
+    };
   }
 
   // Sync

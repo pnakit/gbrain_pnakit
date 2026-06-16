@@ -30,6 +30,17 @@ export interface LinkBatchInput {
   origin_field?: string;
 }
 
+/** Result of deleteBySourceId (GDPR erasure by ingest source_ref). */
+export interface DeleteBySourceResult {
+  source_ref: string;
+  /** Number of ingest_log rows that matched source_ref. */
+  ingest_rows_matched: number;
+  /** Slugs deleted (real run) or that WOULD be deleted (dry run). */
+  pages_deleted: string[];
+  /** Slugs skipped because they also derive from another source_ref. */
+  flagged_multi_source: string[];
+}
+
 /** Input row for addTimelineEntriesBatch. Optional fields default to '' (matches NOT NULL DDL). */
 export interface TimelineBatchInput {
   slug: string;
@@ -192,6 +203,25 @@ export interface BrainEngine {
   // Ingest log
   logIngest(entry: IngestLogInput): Promise<void>;
   getIngestLog(opts?: { limit?: number }): Promise<IngestLogEntry[]>;
+
+  /**
+   * GDPR-style erasure: delete everything derived from a single ingest source.
+   *
+   * Finds every page recorded in ingest_log under `sourceRef`, then deletes the
+   * pages whose ONLY ingest provenance is that source (the FK cascade removes
+   * chunks/links/timeline/raw_data/files/versions). A page that was also ingested
+   * from a DIFFERENT source_ref is NOT deleted — it is returned in
+   * `flagged_multi_source` for human review, so erasing one source can't silently
+   * destroy a page that legitimately derives from another.
+   *
+   * With `dryRun`, nothing is deleted; the same classification is returned so the
+   * caller can preview the blast radius. Also deletes the matching ingest_log rows
+   * on a real run so the provenance trail for the erased source is gone too.
+   */
+  deleteBySourceId(
+    sourceRef: string,
+    opts?: { dryRun?: boolean },
+  ): Promise<DeleteBySourceResult>;
 
   // Sync
   updateSlug(oldSlug: string, newSlug: string): Promise<void>;

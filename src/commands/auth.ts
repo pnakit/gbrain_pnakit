@@ -10,6 +10,7 @@
  */
 import postgres from 'postgres';
 import { createHash, randomBytes } from 'crypto';
+import { brainScopeTag } from '../core/brain-scope.ts';
 
 const DATABASE_URL = process.env.DATABASE_URL || process.env.GBRAIN_DATABASE_URL;
 if (!DATABASE_URL && process.argv[2] !== 'test') {
@@ -25,17 +26,22 @@ function generateToken(): string {
   return 'gbrain_' + randomBytes(32).toString('hex');
 }
 
-async function create(name: string) {
-  if (!name) { console.error('Usage: auth create <name>'); process.exit(1); }
+async function create(name: string, brain?: string) {
+  if (!name) { console.error('Usage: auth create <name> [--brain <brain>]'); process.exit(1); }
   const sql = postgres(DATABASE_URL!);
   const token = generateToken();
   const hash = hashToken(token);
+  // Bind the token to a single brain when --brain is given. Stored on the
+  // existing scopes[] column as `brain:<name>`; the serving layer enforces it
+  // via tokenScopesAllowBrain. No --brain => unrestricted (back-compat).
+  const scopes: string[] | null = brain ? [brainScopeTag(brain)] : null;
 
   try {
     await sql`
-      INSERT INTO access_tokens (name, token_hash)
-      VALUES (${name}, ${hash})
+      INSERT INTO access_tokens (name, token_hash, scopes)
+      VALUES (${name}, ${hash}, ${scopes})
     `;
+    if (brain) console.log(`Token bound to brain "${brain}".`);
     console.log(`Token created for "${name}":\n`);
     console.log(`  ${token}\n`);
     console.log('Save this token — it will not be shown again.');
@@ -56,7 +62,7 @@ async function list() {
   const sql = postgres(DATABASE_URL!);
   try {
     const rows = await sql`
-      SELECT name, created_at, last_used_at, revoked_at
+      SELECT name, scopes, created_at, last_used_at, revoked_at
       FROM access_tokens
       ORDER BY created_at DESC
     `;
@@ -64,14 +70,15 @@ async function list() {
       console.log('No tokens found. Create one: bun run src/commands/auth.ts create "my-client"');
       return;
     }
-    console.log('Name                  Created              Last Used            Status');
+    console.log('Name                  Created              Status   Brain');
     console.log('─'.repeat(80));
     for (const r of rows) {
       const name = (r.name as string).padEnd(20);
       const created = new Date(r.created_at as string).toISOString().slice(0, 19);
-      const lastUsed = r.last_used_at ? new Date(r.last_used_at as string).toISOString().slice(0, 19) : 'never'.padEnd(19);
-      const status = r.revoked_at ? 'REVOKED' : 'active';
-      console.log(`${name}  ${created}  ${lastUsed}  ${status}`);
+      const status = (r.revoked_at ? 'REVOKED' : 'active').padEnd(7);
+      const scopes = (r.scopes as string[] | null) || [];
+      const brain = scopes.filter((s) => s.startsWith('brain:')).map((s) => s.slice(6)).join(',') || 'any';
+      console.log(`${name}  ${created}  ${status}  ${brain}`);
     }
   } finally {
     await sql.end();
@@ -219,7 +226,13 @@ async function test(url: string, token: string) {
 // CLI dispatch
 const [cmd, ...args] = process.argv.slice(2);
 switch (cmd) {
-  case 'create': await create(args[0]); break;
+  case 'create': {
+    const bIdx = args.indexOf('--brain');
+    const brain = bIdx >= 0 ? args[bIdx + 1] : undefined;
+    const nameArg = args.find((a, i) => !a.startsWith('--') && i !== bIdx + 1);
+    await create(nameArg || '', brain);
+    break;
+  }
   case 'list': await list(); break;
   case 'revoke': await revoke(args[0]); break;
   case 'test': {
@@ -233,7 +246,7 @@ switch (cmd) {
     console.log(`GBrain Token Management
 
 Usage:
-  bun run src/commands/auth.ts create <name>      Create a new access token
+  bun run src/commands/auth.ts create <name> [--brain <brain>]  Create an access token (optionally bound to one brain)
   bun run src/commands/auth.ts list               List all tokens
   bun run src/commands/auth.ts revoke <name>       Revoke a token
   bun run src/commands/auth.ts test <url> --token <token>  Smoke test a remote MCP server
