@@ -408,3 +408,26 @@ ${longText}
     }
   });
 });
+
+describe('importFromContent slug normalization (uppercase-slug regression)', () => {
+  test('lowercases the slug ONCE so putPage and upsertChunks agree', async () => {
+    const engine = mockEngine();
+    const result = await importFromContent(
+      engine,
+      'Comms/Meetings/01KT4B9A',
+      '# Title\n\nsome body content to force at least one chunk',
+      { noEmbed: true },
+    );
+    expect(result.status).toBe('imported');
+    expect(result.slug).toBe('comms/meetings/01kt4b9a');
+    const calls = (engine as any)._calls as { method: string; args: any[] }[];
+    const putPage = calls.find(c => c.method === 'putPage');
+    const upsertChunks = calls.find(c => c.method === 'upsertChunks');
+    expect(putPage).toBeDefined();
+    expect(upsertChunks).toBeDefined();
+    // The bug: putPage lowercased the slug, upsertChunks looked up the raw
+    // (uppercase) slug -> "Page not found". Both must see the same lowercased slug.
+    expect(putPage!.args[0]).toBe('comms/meetings/01kt4b9a');
+    expect(upsertChunks!.args[0]).toBe('comms/meetings/01kt4b9a');
+  });
+});
