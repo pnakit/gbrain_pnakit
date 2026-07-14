@@ -48,20 +48,28 @@ function logError(phase: string, e: unknown) {
  * Bun (or Node) runtime binary on source installs, not `gbrain`. Blindly
  * using it would spawn `bun jobs work`, which does not work.
  *
- * Order of resolution:
+ * A candidate must also EXIST. Under `bun build --compile`, argv[1] is a
+ * virtual path inside the bundle — `/$bunfs/root/gbrain` — which ends in
+ * `/gbrain`, satisfies every name check here, and is not a file. spawn()
+ * raises ENOENT on it. On the box where this was found, that made autopilot
+ * die on startup and get restarted by systemd every 10 seconds for 27 days:
+ * 226,319 failed spawns, and the sync loop never ran once. A name test alone
+ * cannot tell a real executable from a virtual one; only the filesystem can.
+ *
+ * Order of resolution (each candidate must exist on disk):
  *   1. argv[1] if it clearly points at a gbrain entry (cli.ts or /gbrain).
  *   2. process.execPath when running as the compiled binary.
  *   3. `which gbrain` for installs where the binary is on $PATH.
  *   4. Throw — nothing on $PATH, no way to supervise the worker.
  */
 export function resolveGbrainCliPath(): string {
-  const arg1 = process.argv[1] ?? '';
-  if (arg1.endsWith('/gbrain') || arg1.endsWith('/cli.ts') || arg1.endsWith('\\gbrain.exe')) {
-    return arg1;
-  }
-  const exec = process.execPath ?? '';
-  if (exec.endsWith('/gbrain') || exec.endsWith('\\gbrain.exe')) {
-    return exec;
+  const looksLikeGbrain = (p: string) =>
+    p.endsWith('/gbrain') || p.endsWith('/cli.ts') || p.endsWith('\\gbrain.exe');
+
+  for (const candidate of [process.argv[1] ?? '', process.execPath ?? '']) {
+    if (candidate && looksLikeGbrain(candidate) && existsSync(candidate)) {
+      return candidate;
+    }
   }
   try {
     const which = execSync('which gbrain', { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -129,26 +137,44 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
   let workerProc: ChildProcess | null = null;
   let crashCount = 0;
 
+  // Dispatch is an optimisation; sync + extract + embed are the job. If the
+  // worker cannot be spawned we degrade to inline and keep the brain current.
+  // Previously any failure here — an unresolvable CLI path, a spawn ENOENT,
+  // which throws synchronously and so fires before the 'exit' handler below is
+  // ever attached — killed the daemon on startup, and the loop that maintains
+  // the brain never ran at all.
+  let dispatching = useMinionsDispatch;
   if (useMinionsDispatch) {
-    const cliPath = resolveGbrainCliPath();
     const startWorker = () => {
-      const child = spawn(cliPath, ['jobs', 'work'], { stdio: 'inherit', env: process.env });
-      workerProc = child;
-      console.log(`[autopilot] Minions worker spawned (pid: ${child.pid})`);
-      child.on('exit', (code) => {
-        workerProc = null;
-        if (stopping) return;
-        if (crashCount >= 5) {
-          console.error('[autopilot] 5 consecutive worker crashes, giving up.');
-          process.exit(1);
-        }
-        crashCount++;
-        console.error(`[autopilot] worker exited code=${code}, restart #${crashCount} in 10s`);
-        setTimeout(startWorker, 10_000);
-      });
+      try {
+        const child = spawn(resolveGbrainCliPath(), ['jobs', 'work'], { stdio: 'inherit', env: process.env });
+        workerProc = child;
+        console.log(`[autopilot] Minions worker spawned (pid: ${child.pid})`);
+        child.on('error', (err) => {
+          workerProc = null;
+          console.error(`[autopilot] worker failed to start: ${err.message} — falling back to inline steps`);
+          dispatching = false;
+        });
+        child.on('exit', (code) => {
+          workerProc = null;
+          if (stopping) return;
+          if (crashCount >= 5) {
+            console.error('[autopilot] 5 consecutive worker crashes — falling back to inline steps.');
+            dispatching = false;
+            return;
+          }
+          crashCount++;
+          console.error(`[autopilot] worker exited code=${code}, restart #${crashCount} in 10s`);
+          setTimeout(startWorker, 10_000);
+        });
+      } catch (err: any) {
+        console.error(`[autopilot] could not spawn the Minions worker: ${err?.message} — falling back to inline steps`);
+        dispatching = false;
+      }
     };
     startWorker();
-  } else {
+  }
+  if (!useMinionsDispatch) {
     const why = mode === 'off' ? 'minion_mode=off'
       : (engineType !== 'postgres' ? 'engine=pglite' : 'flag=--inline');
     console.log(`[autopilot] running steps inline (${why})`);
@@ -201,7 +227,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       } catch (e) { logError('reconnect', e); }
     }
 
-    if (useMinionsDispatch) {
+    if (dispatching) {
       // Submit ONE autopilot-cycle job per cycle slot. The idempotency key
       // dedupes overrun submissions — if a cycle's job runs longer than
       // the interval, the next submission is a no-op at the DB layer
